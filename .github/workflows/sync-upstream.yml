@@ -1,0 +1,66 @@
+name: 同步上游并构建镜像
+
+on:
+  schedule:
+    # 每周一 02:00 UTC（北京时间 10:00）检查上游更新
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 即使上游没有更新也重新构建镜像
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 合并上游代码
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - name: 检出 fork
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: 合并上游 master
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/HBAI-Ltd/Toonflow-app.git
+          git fetch --no-tags upstream master
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "上游没有新提交，跳过"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit FETCH_HEAD; then
+            git merge --abort
+            echo "::error::与上游存在冲突，需要人工解决后手动触发 Docker 镜像构建"
+            exit 1
+          fi
+          git push origin master
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  docker:
+    name: 构建 Docker 镜像
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || inputs.force
+    uses: ./.github/workflows/docker.yml
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+      platforms: linux/amd64
